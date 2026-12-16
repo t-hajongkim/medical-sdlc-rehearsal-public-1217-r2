@@ -1,0 +1,116 @@
+name: Research report rebuild
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: "대시보드를 다시 묶을 이슈 번호"
+        required: true
+        type: string
+      pr_number:
+        description: "(선택) 본문을 다시 만들 연구 결과 PR 번호. AI 딥리서치가 끝나면 자동으로 채워집니다."
+        required: false
+        type: string
+      branch:
+        description: "(선택) 결과를 읽을 브랜치. 비우면 기본 브랜치"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  rebuild:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    env:
+      ISSUE_NUM: ${{ inputs.issue_number }}
+      PR_NUM: ${{ inputs.pr_number }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.branch || github.event.repository.default_branch }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -q -r requirements.txt
+      - name: 입력 확인
+        run: |
+          case "$ISSUE_NUM" in ''|*[!0-9]*) echo "::error::이슈 번호가 올바르지 않습니다."; exit 1 ;; esac
+          case "$PR_NUM" in *[!0-9]*) echo "::error::PR 번호가 올바르지 않습니다."; exit 1 ;; esac
+      - name: 딥리서치 형식 확인
+        run: |
+          DIVE="research/analysis/${ISSUE_NUM}/paper-dive.json"
+          if [ -f "$DIVE" ]; then python -m harness.core paper-dive check "$DIVE"; fi
+      - name: 검증된 JSON으로 오프라인 대시보드 재빌드
+        run: |
+          python -m harness.core bundle "research/analysis/${ISSUE_NUM}" --out "$RUNNER_TEMP/research-report-${ISSUE_NUM}"
+      - name: 연구 결과 PR 본문 다시 만들기와 Issue 안내
+        if: inputs.pr_number != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          D="research/analysis/${ISSUE_NUM}"
+          python -m harness.recommend.result_review check-public
+          python -m harness.core pr-body result "$D/analysis.json" \
+            --execution "$D/execution-result.json" \
+            --verification "$D/verification.json" \
+            --paper-dive "$D/paper-dive.json" \
+            --run-url "$RUN_URL" \
+            --out "$RUNNER_TEMP/pr.md"
+          python -m harness.recommend.result_review label "$RUNNER_TEMP/pr.md"
+          printf '\nCloses #%s\n' "$ISSUE_NUM" >> "$RUNNER_TEMP/pr.md"
+          gh pr edit "$PR_NUM" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/pr.md"
+          SOURCE="$(python -c "import json,sys; print(json.load(open(sys.argv[1],encoding='utf-8')).get('generated_by',''))" "$D/paper-dive.json" 2>/dev/null || true)"
+          if [ "$SOURCE" = "ai-deep-dive" ]; then
+            echo "논문 해설 [0]~[6]을 결과 PR #$PR_NUM 에 반영했습니다. 결과와 근거를 검토하세요. 최종 파일은 사람의 반영 후 제공합니다." > "$RUNNER_TEMP/comment.md"
+            gh issue comment "$ISSUE_NUM" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/comment.md"
+          fi
+
+  final:
+    if: >-
+      github.event_name == 'pull_request' && github.event.pull_request.merged &&
+      github.ref == 'refs/heads/main' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      startsWith(github.event.pull_request.head.ref, 'research/result-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: write
+    env:
+      PR_NUM: ${{ github.event.pull_request.number }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python -m pip install -q -r requirements.txt
+      - name: 사람이 반영한 연구 한 건의 결과 확인
+        id: result
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -m harness.recommend.atlas final "$RUNNER_TEMP/final"
+      - uses: actions/upload-artifact@v4
+        id: download
+        with:
+          name: research-report-${{ steps.result.outputs.number }}
+          path: ${{ runner.temp }}/final/index.html
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+      - name: 원 Issue에 최종 결과 안내
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_NUM: ${{ steps.result.outputs.number }}
+          URL: ${{ steps.download.outputs.artifact-url }}
+        run: |
+          gh issue comment "$ISSUE_NUM" --repo "$GITHUB_REPOSITORY" \
+            --body "결과 PR #$PR_NUM 반영 완료 — [연구별 최종 결과 내려받기](${URL:?}) (7일 보관). 압축을 풀고 index.html을 여세요."

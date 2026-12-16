@@ -1,0 +1,46 @@
+name: 논문 분석 요청 (GATE 1)
+description: 추천된 후보 논문 중 딥리서치와 고정 모델 비교를 진행할 논문 1편을 고릅니다.
+title: "[논문 분석 요청] "
+labels: ["paper-analysis"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        후보 PR에서 고른 논문 1편의 정보를 넣어 주세요.
+        ‘이 논문을 우리 데이터로 분석해줘’라는 요청은 이 양식을 제출하면 됩니다. 사전 조사 통과 후 공개 논문 딥리서치를 거쳐 계획을 제안합니다. 환자나 기관 정보는 넣지 마세요.
+        중간에 실패하면 실패한 단계와 다음 할 일이 이 이슈에 댓글로 달립니다. 문제를 고친 뒤 이 이슈에 `/retry` 댓글을 남기면 이어서 다시 실행합니다.
+  - type: input
+    id: candidate_id
+    attributes:
+      label: 후보 ID
+      description: 후보 PR에 표시된 ID(예시 openalex:W123, pubmed:123, arxiv:2501.12345)를 확인하세요.
+      placeholder: openalex:W4323347338
+    validations:
+      required: true
+  - type: input
+    id: target_paper
+    attributes:
+      label: 논문 제목 또는 링크
+      placeholder: https://doi.org/10.1148/radiol.222268
+    validations:
+      required: true
+  - type: dropdown
+    id: perspective
+    attributes:
+      label: 확인 관점
+      options: ["전체 비교", "표본과 변수", "라벨과 지표", "해석 한계"]
+      default: 0
+  - type: dropdown
+    id: extra_request
+    attributes:
+      label: 추가 요청
+      options: ["없음", "누락 자료 설명", "추가 준비 사항 설명"]
+      default: 0
+  - type: textarea
+    id: focus_question
+    attributes:
+      label: 집중해서 비교할 임상 질문과 범위
+      description: 선택 사항입니다. 비워도 됩니다. 관심사는 참고만 하며 실제 분석은 구축 때 승인한 조건으로만 제안합니다.
+      placeholder: "제공 흉부 X선 영상에서 촬영 방향 AP와 PA에 따라 18개 소견의 평균 점수는 어떻게 다른가요?"
+    validations:
+      required: false

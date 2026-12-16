@@ -1,0 +1,21 @@
+{
+  "specialty": "영상의학과",
+  "preset": "radiology",
+  "research_question": "제공 흉부 X선 영상에서 촬영 방향 AP와 PA에 따라 18개 소견의 평균 점수는 어떻게 다른가요?",
+  "collect_schedule": "0 0 * * *",
+  "comparison_preset": "view",
+  "fixed_model": {
+    "target": "github-actions-cpu",
+    "name": "densenet121-res224-all"
+  },
+  "comparison": {
+    "name": "촬영 방향",
+    "column": "view_position",
+    "values": [
+      "AP",
+      "PA"
+    ]
+  },
+  "query_name": "demo_cohort_by_view",
+  "record_unit": "흉부 X선 영상 1장"
+}

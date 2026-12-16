@@ -1,0 +1,387 @@
+name: Research run
+
+on:
+  push:
+    branches: [main]
+    paths: ["research/analysis/*/plan.json"]
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: "실행할 승인 계획의 이슈 번호"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  actions: write
+  id-token: write
+
+jobs:
+  resolve:
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+      pages: read
+    runs-on: ubuntu-latest
+    outputs:
+      issue_num: ${{ steps.num.outputs.issue_num }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: 승인된 계획의 이슈 번호 파악
+        id: num
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_NUM: ${{ inputs.issue_number }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            NUM="$INPUT_NUM"
+          else
+            NUMS="$(git diff --name-only --diff-filter=AM "$BEFORE_SHA" "$GITHUB_SHA" | sed -n 's#^research/analysis/\([0-9][0-9]*\)/plan\.json$#\1#p' | sort -u)"
+            COUNT="$(printf '%s\n' "$NUMS" | grep -c . || true)"
+            if [ "$COUNT" = "0" ]; then
+              echo "::notice::새로 추가되거나 바뀐 연구 계획이 없어 실행을 건너뜁니다."
+              exit 0
+            fi
+            if [ "$COUNT" != "1" ]; then
+              echo "::error::이번 반영에서 바뀐 연구 계획(plan.json)이 ${COUNT}개입니다. 계획 PR 하나에는 계획 파일이 1개만 있어야 합니다."
+              exit 1
+            fi
+            NUM="$NUMS"
+          fi
+          case "$NUM" in
+            ''|*[!0-9]*) echo "::error::이슈 번호가 올바르지 않습니다."; exit 1 ;;
+          esac
+          PLAN="research/analysis/${NUM}/plan.json"
+          if [ ! -s "$PLAN" ]; then
+            echo "::error::승인된 계획 파일($PLAN)이 main에 없습니다. 계획 PR을 먼저 머지해 주세요."
+            exit 1
+          fi
+          python -c "import json,sys; p=json.load(open(sys.argv[1],encoding='utf-8')); sys.exit(0 if p.get('issue_number')==int(sys.argv[2]) else '계획 파일의 이슈 번호가 경로와 다릅니다.')" "$PLAN" "$NUM"
+          test "$GITHUB_REF" = refs/heads/main
+          echo "PLAN_ISSUE=$NUM" >> "$GITHUB_ENV"
+          python -m harness.recommend.run_followup policy
+          pip install -q -r requirements.txt
+          gh api "repos/$GITHUB_REPOSITORY/issues/$NUM" > "$RUNNER_TEMP/issue.json"
+          python -m harness.recommend.probing verify "$NUM"
+          echo "issue_num=$NUM" >> "$GITHUB_OUTPUT"
+      - name: 실패 안내 댓글 (연구 이슈)
+        if: failure() && env.PLAN_ISSUE != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FAIL_ISSUE: ${{ env.PLAN_ISSUE }}
+        run: |
+          STAGE="알 수 없는 단계"
+          KIND="fix"
+          if [ "${{ steps.num.outcome }}" = "failure" ]; then STAGE="승인된 계획 확인"; KIND="fix"
+          fi
+          RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          if [ "$KIND" = "transient" ]; then
+            HINT="일시적인 오류로 보입니다. 자동으로 한 번 다시 시도했지만 실패했습니다."
+            NEXT="잠시 후 이 이슈에 **/retry** 댓글을 남기면 다시 실행합니다."
+          else
+            HINT="다시 실행만으로는 해결되지 않을 가능성이 높습니다."
+            NEXT="실행 기록에서 원인을 확인하고, 파이프라인을 고치는 Build PR을 머지한 뒤 이 이슈에 **/retry** 댓글을 남겨 주세요."
+          fi
+          printf '%s\n' \
+            "### 연구 실행에 실패했습니다" \
+            "" \
+            "- 실패한 단계: $STAGE" \
+            "- $HINT" \
+            "- 다음 할 일: $NEXT" \
+            "" \
+            "실행 기록: $RUN_URL" > "$RUNNER_TEMP/failure.md"
+          gh issue comment "$FAIL_ISSUE" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/failure.md"
+
+  run:
+    outputs:
+      pr_number: ${{ steps.report.outputs.pr_number }}
+      result_sha: ${{ steps.report.outputs.result_sha }}
+    needs: resolve
+    concurrency:
+      group: research-run-${{ needs.resolve.outputs.issue_num }}
+      cancel-in-progress: false
+    if: needs.resolve.outputs.issue_num != ''
+    runs-on: ubuntu-latest
+    env:
+      ISSUE_NUM: ${{ needs.resolve.outputs.issue_num }}
+      DATA_LOCAL_PATH: ${{ vars.DATA_LOCAL_PATH }}
+      DATA_STORAGE_ACCOUNT: ${{ vars.DATA_STORAGE_ACCOUNT }}
+      DATA_STORAGE_CONTAINER: ${{ vars.DATA_STORAGE_CONTAINER }}
+      DATA_STORAGE_PATH: ${{ vars.DATA_STORAGE_PATH }}
+      MODEL_LOCAL_PATH: ${{ vars.MODEL_LOCAL_PATH }}
+      MODEL_STORAGE_PATH: ${{ vars.MODEL_STORAGE_PATH }}
+      AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: 실제 저장소 공개 설정 조회 및 승인 실행 검증
+        id: verify
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          repo_field() {
+            gh api "repos/${{ github.repository }}" --jq "$1" || { sleep 10; gh api "repos/${{ github.repository }}" --jq "$1"; }
+          }
+          PRIVATE="$(repo_field '.private')"
+          PAGES="$(repo_field 'if .has_pages then "enabled" else "disabled" end')"
+          pip install -q -r requirements.txt
+          python -m harness.core verify-execution data/data-source.json \
+            --plan-id "study-${ISSUE_NUM}" \
+            --merge-sha "${{ github.sha }}" \
+            --private "$PRIVATE" \
+            --pages "$PAGES"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: DenseNet121 CPU 환경과 공개 가중치 확인
+        id: dense_setup
+        run: |
+          python -m pip install -q -r requirements.txt -r requirements-densenet.txt
+          python -m harness.demo_model.densenet download
+      - name: 안전 바닥 데이터 연결 (fetch-data)
+        id: fetch_first
+        continue-on-error: true
+        uses: ./.github/actions/fetch-data
+      - name: 데이터 연결 재시도 대기
+        if: steps.fetch_first.outcome == 'failure'
+        run: |
+          echo "::warning::데이터 연결에 실패해 30초 뒤 한 번 다시 시도합니다."
+          sleep 30
+      - name: 안전 바닥 데이터 연결 재시도 (fetch-data)
+        id: fetch_retry
+        if: steps.fetch_first.outcome == 'failure'
+        uses: ./.github/actions/fetch-data
+      - name: STEP 04a 승인 쿼리 실행과 공개 가능성 판정
+        id: query
+        env:
+          DATA_FILE: ${{ steps.fetch_retry.outputs.file || steps.fetch_first.outputs.file }}
+        run: |
+          mkdir -p "research/analysis/${ISSUE_NUM}"
+          python -m harness.core query data/data-source.json demo_cohort_by_view --queries-dir research/queries --file "$DATA_FILE" > "$RUNNER_TEMP/query.json"
+          python -m harness.core check-publish "$RUNNER_TEMP/query.json" > "$RUNNER_TEMP/publish.json"
+          python - <<'PY'
+          import json, os
+          from datetime import datetime, timezone
+          from pathlib import Path
+          num = int(os.environ["ISSUE_NUM"])
+          tmp = Path(os.environ["RUNNER_TEMP"])
+          qres = json.loads((tmp / "query.json").read_text(encoding="utf-8"))
+          pub = json.loads((tmp / "publish.json").read_text(encoding="utf-8"))
+          analysis = {
+              "issue_number": num,
+              "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+              "verdict": "conditional" if pub["disclosure_status"] == "withheld" else "applicable",
+              "verdict_reason": pub["reason"],
+              "disclosure_status": pub["disclosure_status"],
+              "query_results": [qres],
+              "evidence": [{"claim": f"승인 쿼리 demo_cohort_by_view 결과 ({qres.get('summary', '')})", "source_ref": "research/queries/demo_cohort_by_view.sql"}],
+              "model_request": {"required": True, "target_runtime": "github-actions-cpu", "conditions": []},
+          }
+          data_file = os.environ.get("DATA_FILE", "")
+          if data_file:
+              import hashlib
+              analysis["data_sha256"] = hashlib.sha256(Path(data_file).read_bytes()).hexdigest()
+          Path(f"research/analysis/{num}/analysis.json").write_text(json.dumps(analysis, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          PY
+      - name: STEP 05 고정 모델 실행 (.sh, 런타임 분기 0)
+        id: model
+        env:
+          DATA_FILE: ${{ steps.fetch_retry.outputs.file || steps.fetch_first.outputs.file }}
+        run: |
+          bash research/scripts/prepare_model_input.sh data/data-source.json "research/analysis/${ISSUE_NUM}/execution-result.json"
+      - name: Azure에서 받은 원본 데이터 정리
+        if: always()
+        run: python -m harness.data_access cleanup --spec data/data-source.json
+      - name: STEP 04b 선택 논문 자리 표시본과 자동 검사
+        id: checks
+        run: |
+          python - <<'PY'
+          import json, os
+          from datetime import datetime, timezone
+          from pathlib import Path
+          num = int(os.environ["ISSUE_NUM"])
+          base = Path(f"research/analysis/{num}")
+          plan = json.loads((base / "plan.json").read_text(encoding="utf-8")) if (base / "plan.json").is_file() else {}
+          from harness.core.paper_dive import write_placeholder
+          from harness.recommend.probing import select
+          probe = json.loads((base / "probing.json").read_text(encoding="utf-8"))
+          history, _ = select(plan["reference_paper"], probe["answer"]["url"])
+          write_placeholder(base, rec_root=history.parent)
+          from harness.core.bundle import scan_for_identifiers
+          analysis = json.loads((base / "analysis.json").read_text(encoding="utf-8"))
+          texts = "\n".join(p.read_text(encoding="utf-8") for p in sorted(base.glob("*.json")))
+          id_hits = scan_for_identifiers(texts)
+          query_file = Path("research/queries/demo_cohort_by_view.sql")
+          scope_ok = plan.get("issue_number") == num and query_file.is_file() and (analysis.get("query_results") or [{}])[0].get("query_name") == "demo_cohort_by_view"
+          checks = [
+              {"id": "v-scope", "category": "scope_compliance", "passed": scope_ok,
+                "detail": "승인 계획의 이슈 번호와 승인 쿼리(demo_cohort_by_view) 실행 일치" if scope_ok else "승인 계획 또는 승인 쿼리와 실행 내용이 일치하지 않음"},
+              {"id": "v-privacy", "category": "privacy_suppression", "passed": not id_hits,
+                "detail": "주민번호와 전화, 이메일 패턴 없음" if not id_hits
+                else f"식별자 패턴 {', '.join(id_hits)}"},
+          ]
+          from harness.demo_model.densenet import verify_dense
+          from harness.recommend.probing import check
+          execution = json.loads((base / "execution-result.json").read_text(encoding="utf-8"))
+          check(execution, "execution-result")
+          verify_dense(plan, analysis, execution)
+          checks.append({"id": "v-dense", "category": "numeric_match", "passed": True,
+                         "detail": "승인 가중치 정보, 그룹별 영상 수와 18개 소견 평균 점수 형식 확인"})
+          verif = {
+              "issue_number": num,
+              "verified_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+              "target_file": f"research/analysis/{num}/analysis.json",
+              "verifier": "자동 코드 검사 (AI 독립 검토 미수행)",
+              "passed": all(c["passed"] for c in checks),
+              "checks": checks,
+              "blocking_issues": [c["detail"] for c in checks if not c["passed"]],
+          }
+          (base / "verification.json").write_text(json.dumps(verif, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          PY
+      - name: STEP 06 오프라인 대시보드(index.html) 묶음 생성
+        id: bundle
+        run: |
+          python -m harness.core bundle "research/analysis/${ISSUE_NUM}" --out "$RUNNER_TEMP/research-report-${ISSUE_NUM}"
+      - name: 한국어 GATE 3 PR 본문 생성 및 Issue 안내 댓글
+        id: report
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          python -m harness.recommend.result_review check-public
+          python -m harness.core pr-body result "research/analysis/${ISSUE_NUM}/analysis.json" \
+            --execution "research/analysis/${ISSUE_NUM}/execution-result.json" \
+            --verification "research/analysis/${ISSUE_NUM}/verification.json" \
+            --paper-dive "research/analysis/${ISSUE_NUM}/paper-dive.json" \
+            --run-url "$RUN_URL" \
+            --out "$RUNNER_TEMP/pr.md"
+          python -m harness.recommend.result_review label "$RUNNER_TEMP/pr.md"
+          printf '\nCloses #%s\n' "$ISSUE_NUM" >> "$RUNNER_TEMP/pr.md"
+          BRANCH="research/result-${ISSUE_NUM}-${GITHUB_RUN_ID}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$BRANCH"
+          git add "research/analysis/${ISSUE_NUM}/"{analysis,execution-result,verification,paper-dive}.json
+          git commit -m "[연구 결과와 검증] 영상의학과 #${ISSUE_NUM}"
+          git push -u origin "$BRANCH"
+          PR_URL="$(gh pr create --base main --head "$BRANCH" \
+            --title "[연구 결과와 검증] 영상의학과 (#${ISSUE_NUM})" \
+            --body-file "$RUNNER_TEMP/pr.md")"
+          PR_NUM="${PR_URL##*/}"
+          python -m harness.core issue-comment result --pr-number "$PR_NUM" --pr-url "$PR_URL" --run-url "$RUN_URL" --out "$RUNNER_TEMP/comment.md"
+          echo "pr_number=$PR_NUM" >> "$GITHUB_OUTPUT"
+          echo "result_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          PR_NUM="$PR_NUM" python -m harness.recommend.result_review label "$RUNNER_TEMP/comment.md"
+          gh issue comment "$ISSUE_NUM" --body-file "$RUNNER_TEMP/comment.md"
+          if [ -f .github/workflows/research-deep-dive.lock.yml ]; then
+            gh workflow run research-deep-dive.lock.yml --ref "${{ github.event.repository.default_branch }}" \
+              -f issue_number="$ISSUE_NUM" -f pr_number="$PR_NUM" -f pr_branch="$BRANCH" \
+              && echo "::notice::선택 논문 AI 딥리서치를 시작했습니다. 끝나면 결과 PR과 대시보드가 다시 만들어집니다." \
+              || echo "::warning::AI 딥리서치를 시작하지 못했습니다. 결과 PR에는 자리 표시본이 남습니다."
+          else
+            echo "::notice::AI 딥리서치 워크플로가 없어 자리 표시본으로 둡니다."
+          fi
+      - name: 실패 안내 댓글 (연구 이슈)
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FAIL_ISSUE: ${{ env.ISSUE_NUM }}
+        run: |
+          STAGE="알 수 없는 단계"
+          KIND="fix"
+          if [ "${{ steps.verify.outcome }}" = "failure" ]; then STAGE="승인 실행 검증 (저장소 공개 설정, 승인 정보)"; KIND="fix"
+          elif [ "${{ steps.fetch_retry.outcome }}" = "failure" ]; then STAGE="데이터 연결 (fetch-data)"; KIND="transient"
+          elif [ "${{ steps.query.outcome }}" = "failure" ]; then STAGE="승인 쿼리 실행과 공개 가능성 판정"; KIND="fix"
+          elif [ "${{ steps.model.outcome }}" = "failure" ]; then STAGE="고정 모델 실행"; KIND="fix"
+          elif [ "${{ steps.checks.outcome }}" = "failure" ]; then STAGE="논문 정보 정리와 자동 검사"; KIND="fix"
+          elif [ "${{ steps.bundle.outcome }}" = "failure" ]; then STAGE="비공개 대시보드 묶음 생성"; KIND="fix"
+          elif [ "${{ steps.report.outcome }}" = "failure" ]; then STAGE="결과 PR 열기와 이슈 안내"; KIND="transient"
+          fi
+          RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          if [ "${{ steps.dense_setup.outcome }}" = failure ]; then
+            STAGE="DenseNet121 CPU 환경 또는 가중치 준비"
+            HINT="공식 가중치 접근과 무결성, CPU 의존성을 확인하세요."
+            NEXT="준비가 어렵다면 Builder에서 다시 선택하고 새 계획을 승인하세요. 자동 대체하지 않습니다."
+          elif [ "${{ steps.model.outcome }}" = failure ]; then
+            STAGE="DenseNet121 영상 추론"
+            HINT="실행 기록에서 영상 누락, 형식과 가중치 오류를 확인하세요."
+            NEXT="준비가 어렵다면 Builder에서 다시 선택하고 새 계획을 승인하세요. 자동 대체하지 않습니다."
+          elif [ "$KIND" = "transient" ]; then
+            HINT="일시적인 오류로 보입니다. 자동으로 한 번 다시 시도했지만 실패했습니다."
+            NEXT="잠시 후 이 이슈에 **/retry** 댓글을 남기면 다시 실행합니다."
+          else
+            HINT="다시 실행만으로는 해결되지 않을 가능성이 높습니다."
+            NEXT="실행 기록에서 원인을 확인하고, 파이프라인을 고치는 Build PR을 머지한 뒤 이 이슈에 **/retry** 댓글을 남겨 주세요."
+          fi
+          printf '%s\n' \
+            "### 연구 실행에 실패했습니다" \
+            "" \
+            "- 실패한 단계: $STAGE" \
+            "- $HINT" \
+            "- 다음 할 일: $NEXT" \
+            "" \
+            "실행 기록: $RUN_URL" > "$RUNNER_TEMP/failure.md"
+          gh issue comment "$FAIL_ISSUE" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/failure.md"
+  result_review:
+    needs: [resolve, run]
+    if: github.ref == 'refs/heads/main' && needs.run.outputs.pr_number != ''
+    runs-on: ubuntu-latest
+    permissions:
+      pages: read
+      contents: read
+      actions: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ISSUE_NUM: ${{ needs.resolve.outputs.issue_num }}
+      PR_NUM: ${{ needs.run.outputs.pr_number }}
+      RESULT_SHA: ${{ needs.run.outputs.result_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - name: 승인된 본 분석 집계와 공개 초록만 준비
+        run: |
+          set -euo pipefail
+          python -m harness.recommend.run_followup policy
+          python -m pip install -q -r requirements.txt
+          python -m harness.recommend.result_review request
+      - uses: actions/upload-artifact@v4
+        with:
+          name: result-input-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/request.json
+          if-no-files-found: error
+          retention-days: 1
+      - name: 별도 Copilot 검토 요청과 해당 실행 응답 수신
+        timeout-minutes: 22
+        run: |
+          set -euo pipefail
+          ID="$(gh api -X POST -H "X-GitHub-Api-Version: 2026-03-10" \
+            "repos/$GITHUB_REPOSITORY/actions/workflows/result-review.lock.yml/dispatches" \
+            -f ref=main -f "inputs[result_run]=$GITHUB_RUN_ID" -f "inputs[attempt]=$GITHUB_RUN_ATTEMPT" \
+            --jq '.workflow_run_id')"
+          [[ "$ID" =~ ^[1-9][0-9]*$ ]]
+          for _ in {1..80}; do
+            RESULT="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$ID" --jq '.conclusion // "pending"')"
+            case "$RESULT" in
+              success) break ;;
+              pending) sleep 15 ;;
+              *) exit 1 ;;
+            esac
+          done
+          test "$RESULT" = success
+          gh run download "$ID" -n ai-verification.json -D "$RUNNER_TEMP/response"
+      - name: 현재 결과와 근거를 다시 대조하고 PR 의견 남기기
+        run: python -m harness.recommend.result_review publish
+      - name: 미검토 안내
+        if: failure()
+        run: |
+          gh pr comment "$PR_NUM" --repo "$GITHUB_REPOSITORY" \
+            --body "본 분석 AI 미검토: 입력, 응답 또는 최신 버전을 확인하지 못했습니다. 이전 의견으로 대체하지 마세요. 결과는 열람할 수 있습니다. 실행 기록: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
