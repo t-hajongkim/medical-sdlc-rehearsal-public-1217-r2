@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 504" role="img" aria-labelledby="title desc">
+  <title id="title">Builder와 함께 만드는 순서</title>
+  <desc id="desc">요약표 반영 뒤 대화를 시작합니다. 채팅에서 조립을 허락하고, 검사 실행을 허용한 뒤 검토를 마친 구축 PR만 반영합니다.</desc>
+  <style>
+    text {font: 20px "Malgun Gothic","Apple SD Gothic Neo","Noto Sans KR",sans-serif; fill:#21344b}
+    .title {font-size:28px;font-weight:700;fill:white}
+    .step {font-weight:700;fill:#075985}
+    .button {font-weight:700;fill:#006451}
+    .note {font-size:18px;fill:#344b60}
+  </style>
+  <rect width="1040" height="504" fill="#fff"/>
+  <path fill="#153451" d="M0 0H1040V70H0Z"/>
+  <text class="title" x="32" y="46">요약표를 반영했다면, 이제 Builder와 대화하세요</text>
+  <path fill="#eef5fa" d="M0 70H1040V142H0ZM0 214H1040V286H0ZM0 358H1040V430H0Z"/>
+  <g class="steps">
+    <text class="step" x="32" y="114">01　대화 시작</text>
+    <text x="261" y="114">Agents에서 medical-sdlc-builder를 선택하고 “같이 만들어줘”를 입력합니다.</text>
+    <text class="step" x="32" y="186">02　조건 선택</text>
+    <text x="261" y="172">분야 → 목적과 비교 기준 → 모델과 실행 환경 → 검색 출처와 주기 확인</text>
+    <text class="note" x="261" y="201">기본은 CPU입니다. Azure Foundry GPU는 준비 점검만 가능합니다.</text>
+    <text class="step" x="32" y="258">03　조립 허락</text>
+    <text class="button" x="261" y="258">“이 계획대로 조립해 주세요”</text>
+    <text x="561" y="258">계획과 흐름도에 동의한 뒤에만 답합니다.</text>
+    <text class="step" x="32" y="330">04　검사 허용</text>
+    <text class="button" x="261" y="330">Approve workflows to run</text>
+    <text x="561" y="330">표준본과 대조합니다. 요청이 뜨면 허용하세요.</text>
+    <text class="step" x="32" y="402">05　구축 PR 반영</text>
+    <text class="button" x="261" y="402">Merge pull request</text>
+    <text x="561" y="402">최신 검사 통과 후 반영하면 추천이 시작됩니다.</text>
+  </g>
+  <text class="note" x="32" y="474">Approve once는 도구 한 번만 허용합니다. 계획을 바꾸려면 조립 전에 수정된 계획을 다시 확인하세요.</text>
+</svg>

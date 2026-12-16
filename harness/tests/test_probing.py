@@ -1,0 +1,472 @@
+import base64
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+import yaml
+
+from harness.recommend import paper_only, probing, result_review
+from harness.recommend import review
+from harness.demo_model.prepare_build import prepare_build
+from harness.recommend.pr_report import render
+from harness.recommend.scaffold import scaffold_workflows
+from harness.tests.test_paper_dive import _ai_dive, critique
+
+
+def save(path, doc):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(doc), encoding="utf-8")
+
+
+PAPER = {"id": "pubmed:123", "url": "https://pubmed.ncbi.nlm.nih.gov/123/", "title": "First",
+         "venue": "Radiology", "abstract": "We studied radiographs grouped by patient age."}
+ISSUE = {"number": 8, "title": "[논문 분석 요청] pubmed:123", "state": "open",
+         "body": "### 후보 ID\n\npubmed:123\n\n### 논문 제목 또는 링크\n\n" + PAPER["url"]
+         + "\n\n### 집중해서 비교할 임상 질문과 범위\n\n연령대별 건수를 비교합니다."}
+
+
+@pytest.fixture
+def study(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    save(Path("research/recommended/2026-01-01/candidates.json"), {"candidates": [PAPER]})
+    save(Path("research/recommended/2026-01-02/candidates.json"),
+         {"candidates": [PAPER | {"id": "pubmed:456", "title": "Latest", "url": "https://pubmed.ncbi.nlm.nih.gov/456/"}]})
+    save(Path("research/config.json"), {"comparison": {"column": "age", "name": "연령대", "values": ["0~39", "40+"]},
+         "research_question": "연령대별 건수를 비교합니다.", "metrics": ["건수"], "query_name": "approved",
+         "fixed_model": {"name": "none", "target": "none"}})
+    sql = Path("research/queries/approved.sql")
+    sql.parent.mkdir()
+    sql.write_text("SELECT count(*) FROM llm.hospital")
+    save(Path("research/analysis/_profile/data-profile.json"),
+         {"record_unit": "영상 한 장", "source": "PRIVATE_SITE", "n_records": 10, "n_subjects": 8,
+          "generated_at": "2026-01-01", "columns": [
+              {"name": "age", "role": "subgroup", "missing_rate": 0, "distribution": {"PRIVATE_SITE": 10}},
+              {"name": "institution_code", "role": "other", "missing_rate": 0, "distribution": {"PRIVATE_SITE": 10}}]})
+    return tmp_path
+
+
+def answer():
+    return dict.fromkeys(probing.TEXT, "연령대별 영상 건수 확인") | {
+        "id": PAPER["id"], "url": PAPER["url"], "evidence": "radiographs grouped by patient age",
+        "column": "age", "feasibility": "부분 가능", "scope": "범위 내"}
+
+
+def test_foundry_never_enters_plan_as_local_model(study):
+    cfg = probing.read(probing.CONFIG)
+    cfg["fixed_model"] = {"target": "azure-ai-foundry", "name": "risk"}
+    save(probing.CONFIG, cfg)
+    with pytest.raises(ValueError, match="호출"):
+        probing.prepare(ISSUE)
+
+
+def test_historical_choice_and_frozen_plan(study):
+    request, plan, meta = probing.prepare(ISSUE)
+    assert request["papers"][0]["title"] == "First"
+    assert "PRIVATE_SITE" not in json.dumps(request) and "institution_code" not in json.dumps(request)
+    assert plan["research_question"] not in json.dumps(request, ensure_ascii=False)
+    assert plan["planned_model"]["name"] == "none" and plan["metrics"] == ["건수"]
+    report = probing.report(request, plan, meta, answer())
+    assert "```mermaid" in report and "Merge" in report and "부분 가능" in report
+    assert "2026-01-01" in report
+    assert probing.prepare(ISSUE | {"body": ISSUE["body"].replace(PAPER["url"], "First")})[0] == request
+
+
+@pytest.mark.parametrize("change", [{"id": "pubmed:456"}, {"url": "https://example.org"},
+                                   {"column": "sex"}, {"method": "unknown"}, {"method": "링크 https://x.org"},
+                                   {"evidence": "not in the abstract"}, {"query": "new"}, {"scope": "범위 밖"}])
+def test_reject_unverified_response(study, change):
+    with pytest.raises(ValueError):
+        probing.report(*probing.prepare(ISSUE), answer() | change)
+
+
+@pytest.mark.parametrize("body", [ISSUE["body"].replace("123/", "456/"), ISSUE["body"] + "\n### 후보 ID\npubmed:123",
+                                  ISSUE["body"] + "\n### 추가 요청\n새로운 모델 실행",
+                                  ISSUE["body"] + "\n### 확인 관점\n임의 분석"])
+def test_reject_mismatched_request(study, body):
+    with pytest.raises(ValueError):
+        probing.prepare(ISSUE | {"body": body})
+
+
+def test_generated_gate(study):
+    scaffold_workflows("research/config.json")
+    workflows = Path(".github/workflows")
+    plan = yaml.safe_load((workflows / "research-plan.yml").read_text(encoding="utf-8"))
+    run = yaml.safe_load((workflows / "research-run.yml").read_text(encoding="utf-8"))
+    assert "paper-probing.lock.yml" in str(plan) and "fetch-data" not in str(plan)
+    retry = next(step for step in plan["jobs"]["plan"]["steps"] if step.get("id") == "retry")
+    assert "research-run.yml" in retry["run"] and "pr merge" not in str(plan)
+    assert "probing verify" in str(run["jobs"]["resolve"])
+    assert "rec_root=" in str(run["jobs"]["run"])
+    steps = plan["jobs"]["plan"]["steps"]
+    assert "public_paper" not in plan["jobs"]
+    public = next(s for s in steps if "paper-only.lock.yml" in str(s))
+    assert "steps.assess.outputs.ready" in public["if"]
+    assert str(steps).index("probing assess") < str(steps).index("paper-only.lock.yml") < str(steps).index("probing publish")
+    assert "RUN_AGENT_TOKEN" not in str(public) and "RUN_AGENT_TOKEN" not in str(plan["jobs"]["plan"])
+
+
+def test_held_issue_build_merge_and_recheck(study, monkeypatch):
+    from harness.recommend import run_followup
+    demo = Path(__file__).parents[2] / "data/demo/data-source.json"
+    for name in ("data/demo/data-source.json", "data/data-source.json"):
+        path = Path(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(demo, path)
+    cfg = probing.read(probing.CONFIG)
+    cfg.update(comparison_preset="sex", research_question="성별 비교")
+    save(probing.CONFIG, cfg)
+    prepare_build(study)
+    before = probing.CONFIG.read_bytes().decode()
+    profile = probing.read(probing.PROFILE)
+    profile["record_unit"] = probing.read(probing.CONFIG)["record_unit"]
+    profile["columns"] = [{"name": c, "role": "subgroup", "missing_rate": 0, "distribution": {"A": 4}}
+                          for c in ("sex", "view_position")]
+    save(probing.PROFILE, profile)
+    issue = ISSUE | {"body": ISSUE["body"].replace("연령대별", "촬영 방향별")}
+    assert probing.conflicting_group(probing.prepare(issue)[0])
+    cfg = probing.read(probing.CONFIG)
+    save(probing.CONFIG, cfg | {"comparison_preset": "view", "research_question": "촬영 방향별 비교"})
+    prepare_build(study)
+    pr = {"merged": True, "merged_by": {"type": "User"}, "title": "[Build #8:31:view_position]",
+          "base": {"ref": "main"}, "head": {"repo": {"full_name": "o/r"}}, "merge_commit_sha": "abc",
+          "created_at": "2026-12-16T12:00:00Z"}
+    monkeypatch.setenv("GITHUB_REPOSITORY", "o/r")
+    monkeypatch.setenv("STUDY_GATE", "1")
+    monkeypatch.setattr(probing, "api", lambda path: pr)
+    monkeypatch.setattr(probing, "held_scope", lambda *args: (run_followup.fingerprint(before), 30))
+    monkeypatch.setattr(probing, "resume_comment", lambda *args, **kw: {
+        "body": "@copilot 촬영 방향으로 변경해서 진행해줘", "created_at": "2026-12-16T11:00:00Z"})
+    monkeypatch.setattr(subprocess, "check_output", lambda args, **kw: {
+        "log": "abc", "show": before.encode(), "diff": "research/config.json\nresearch/queries/demo_cohort_by_view.sql\n"
+        ".github/workflows/research-run.yml\n.github/ISSUE_TEMPLATE/paper-analysis.yml"}[args[1]])
+    request, plan, meta = probing.prepare(issue, build="42")
+    assert request["comparison_column"] == "view_position" and meta["change_comment"] == "31"
+    assert plan["research_question"] == "촬영 방향별 비교" and not probing.conflicting_group(request)
+    pr["merged_by"]["type"] = "Bot"
+    with pytest.raises(ValueError):
+        probing.prepare(issue, build="42")
+
+
+def test_named_resume_cannot_choose_another_column(study, monkeypatch):
+    monkeypatch.setattr(probing, "resume_comment", lambda *args: {"body": "@copilot 기존에 승인한 성별 기준으로 진행해줘"})
+    with pytest.raises(ValueError, match="기존 승인"):
+        probing.prepare(ISSUE, resume="123")
+
+
+@pytest.mark.parametrize("interest", ["", "_No response_", "다른 질문입니다. 별도 자료를 사용해 주세요.", "성별이 아닌 연령대별 건수"])
+def test_optional_interest_never_changes_the_approved_plan(study, interest):
+    original = probing.prepare(ISSUE, "2026-12-16T00:00:00+00:00")[1]
+    issue = ISSUE | {"body": ISSUE["body"].replace(original["research_question"], interest)}
+    request, plan, meta = probing.prepare(issue, original["created_at"])
+    assert plan == original
+    assert not probing.conflicting_group(request)
+    assert "다른 질문" not in json.dumps([request, meta], ensure_ascii=False)
+    assert "승인" in probing.report(request, plan, meta, answer())
+
+
+def invoke(monkeypatch, mode):
+    monkeypatch.setattr(sys, "argv", ["probing", mode, "8"])
+    probing.main()
+
+
+def dive(study):
+    save(study / "answer/paper.json", {"id": PAPER["id"], "url": PAPER["url"], "scope": "초록 기반 제한 분석",
+         "critique": critique(PAPER["abstract"]),
+         "evidence": "radiographs grouped by patient age", "eli5": _ai_dive()["eli5"],
+         "overview5": _ai_dive()["overview5"], "paper_results": "결과 미확인"})
+
+
+def test_probe_requires_matching_dive_and_unchanged_request(study, monkeypatch):
+    save(study / "issue.json", ISSUE)
+    monkeypatch.setenv("RUNNER_TEMP", str(study))
+    invoke(monkeypatch, "request")
+    save(study / "response/probing.json", answer())
+    invoke(monkeypatch, "assess")
+    assert not (study / "research/analysis/8").exists()
+    with pytest.raises(FileNotFoundError):
+        invoke(monkeypatch, "publish")
+    dive(study)
+    output = study / "answer/paper.json"
+    save(output, probing.read(output) | {"id": "pubmed:456"})
+    with pytest.raises(ValueError):
+        invoke(monkeypatch, "publish")
+    dive(study)
+    save(study / "issue.json", ISSUE | {"body": ISSUE["body"] + " 수정"})
+    with pytest.raises(ValueError):
+        invoke(monkeypatch, "publish")
+    assert not (study / "research/analysis/8").exists()
+
+
+def test_blank_question_keeps_same_historical_paper_through_result_review(study, monkeypatch):
+    issue = ISSUE | {"body": ISSUE["body"].replace("연령대별 건수를 비교합니다.", "_No response_")}
+    public = paper_only.selection(issue)
+    save(study / "issue.json", issue)
+    monkeypatch.setenv("RUNNER_TEMP", str(study))
+    invoke(monkeypatch, "request")
+    save(study / "response/probing.json", answer())
+    dive(study)
+    invoke(monkeypatch, "publish")
+    base = study / "research/analysis/8"
+    plan = probing.read(base / "plan.json")
+    probe = probing.read(base / "probing.json")
+    _, paper = probing.select(plan["reference_paper"], probe["answer"]["url"])
+    analysis = {"disclosure_status": "publishable", "evidence": [{"source_ref": "research/queries/approved.sql"}],
+                "query_results": [{"query_name": "approved", "params": {},
+                                   "rows": [{"comparison_group": "40+", "n_records": 4}]}]}
+    execution = {"model": {"name": "none"}, "runtime": "none", "status": "not_applicable",
+                 "disclosure_status": "not_run", "conditions": []}
+    payload = result_review.evidence(plan, paper, analysis, execution)
+    assert payload["paper"] == {k: public[k] for k in ("id", "url", "abstract")}
+    assert payload["counts"] == [{"group": "G2", "n_records": 4}]
+    assert plan["research_question"] not in json.dumps(payload, ensure_ascii=False)
+
+
+@pytest.mark.parametrize("interest", ["촬영 방향별", "view_position별", "성별", "연령대와 촬영 방향별"])
+def test_conflicting_group_cannot_be_replaced_by_positive_ai_answer(study, monkeypatch, interest):
+    save(study / "issue.json", ISSUE | {"body": ISSUE["body"].replace("연령대별", interest)})
+    monkeypatch.setenv("RUNNER_TEMP", str(study))
+    invoke(monkeypatch, "request")
+    save(study / "response/probing.json", answer())
+    invoke(monkeypatch, "publish")
+    assert "/resume-approved" in (study / "hold.md").read_text(encoding="utf-8")
+    assert not (study / "pr.md").exists()
+
+
+def test_outside_comparison_waits_for_explicit_resume(study, monkeypatch):
+    save(study / "issue.json", ISSUE | {"body": ISSUE["body"].replace("연령대별", "촬영 방향별")})
+    monkeypatch.setenv("RUNNER_TEMP", str(study))
+    invoke(monkeypatch, "request")
+    save(study / "response/probing.json", answer() | {
+        "scope": "범위 밖", "feasibility": "추가 준비", "reason": "비교 기준이 일치하지 않습니다",
+    })
+    invoke(monkeypatch, "publish")
+    assert "비교 기준이 일치하지 않습니다" in (study / "hold.md").read_text(encoding="utf-8")
+    assert not (study / "research/analysis/8/plan.json").exists()
+    (study / "hold.md").unlink()
+    monkeypatch.setenv("RESUME_COMMENT", "123")
+    monkeypatch.setattr(probing, "resume_comment", lambda num, cid: {"id": 123, "body": "@copilot 그러면 기존에 승인한 연령대 기준으로 진행해줘"})
+    invoke(monkeypatch, "request")
+    request = probing.read(study / "request.json")
+    assert "interest_topics" not in request and "suggestion" not in request
+    save(study / "response/probing.json", answer())
+    dive(study)
+    invoke(monkeypatch, "publish")
+    assert probing.read(study / "research/analysis/8/plan.json")["comparisons"][0]["column"] == "age"
+    body = (study / "pr.md").read_text(encoding="utf-8")
+    assert "123" in body and "실행에서 제외" in body
+    assert "촬영 방향별 건수" not in body
+
+
+def test_versioned_candidate_and_ct_hold(study, monkeypatch):
+    # 전달된 D-036 서지 사항만 실제 값이다. 초록·판단은 테스트용이다.
+    cid = "arxiv:2612.22637v1"
+    item = PAPER | {"id": cid, "url": "https://arxiv.org/abs/2612.22637v1",
+                    "review": dict.fromkeys(review.FIELDS, "연령대별 건수를 비교합니다."),
+                    "title": "Text-Bridged Contrastive Pretraining with Privileged CT Information for Chest Radiographs",
+                    "abstract": "Synthetic test of CT requirements for chest radiographs."}
+    save(Path("research/recommended/2026-01-01/candidates.json"), {"candidates": [item]})
+    report = render({"warnings": [], "candidates": [item], "approved_question": "연령대별 건수를 비교합니다."}, "https://github.com/o/r")
+    params = parse_qs(urlsplit(report.split("](")[-1].split(")")[0]).query)
+    body = "\n\n".join(f"### {heading}\n\n{params[key][0]}" for heading, key in
+                       zip(probing.FIELDS, ("candidate_id", "target_paper", "focus_question")))
+    body += "\n\n### 확인 관점\n\n라벨과 지표\n\n### 추가 요청\n\n추가 준비 사항 설명"
+    with pytest.raises(ValueError):
+        probing.prepare(ISSUE | {"body": body.replace("/2612.22637v1", "/2612.22637")})
+    save(study / "issue.json", ISSUE | {"body": body})
+    monkeypatch.setenv("RUNNER_TEMP", str(study))
+    invoke(monkeypatch, "request")
+    assert probing.read(study / "request.json")["focus"] == "라벨과 지표"
+    save(study / "response/probing.json", answer() | {"id": cid, "url": item["url"],
+         "evidence": "CT requirements for chest radiographs", "scope": "미확인",
+         "feasibility": "추가 준비", "requirements": "CT 보유 여부 미확인"})
+    invoke(monkeypatch, "publish")
+    assert "CT 보유 여부 미확인" in (study / "hold.md").read_text(encoding="utf-8")
+    assert not (study / "research/analysis/8/plan.json").exists() and not (study / "pr.md").exists()
+
+
+def test_demo_separates_original_question_from_approved_metrics(study):
+    demo = Path(__file__).resolve().parents[2] / "data/demo"
+    shutil.copytree(demo, study / "data/demo")
+    shutil.copyfile(demo / "data-source.json", study / "data/data-source.json")
+    save(probing.CONFIG, {"comparison_preset": "view", "research_question": "촬영 방향별로 어떤 차이가 관찰되나요?",
+                          "fixed_model": {"name": "demo-cpu-majority-baseline", "target": "github-actions-cpu"}})
+    prepare_build(study)
+    profile = probing.read(probing.PROFILE)
+    profile.update(record_unit="흉부 X선 영상 1장", columns=[
+        {"name": "view_position", "role": "subgroup", "missing_rate": 0, "distribution": {"AP": 4, "PA": 6}},
+        {"name": "findings_label", "role": "label", "missing_rate": 0, "distribution": {"No Finding": 7, "Other": 3}}])
+    save(probing.PROFILE, profile)
+    question = "view_position별 findings_label 분포를 ZeroR 기준선과 비교하면 어떤 편향이 드러나는가?"
+    item = PAPER | {"review_status": review.AUTOMATIC,
+                    "review": dict.fromkeys(review.FIELDS, "공개 초록 기준 확인") | {"question": question}}
+    save(Path("research/recommended/2026-01-01/candidates.json"), {"candidates": [item]})
+    request, plan, meta = probing.prepare(ISSUE | {"body": ISSUE["body"].replace("연령대별 건수를 비교합니다.", question)})
+    assert request["suggestion"] == meta["question"] == question != plan["research_question"]
+    body = probing.report(request, plan, meta, answer() | {"column": "view_position"})
+    assert all(word in body for word in ("AP, PA", "소견 분포", "별도 표", "편향의 존재나 원인", "직접 비교하지"))
+    assert "소견 없음(No Finding) 라벨 비율" in plan["metrics"]
+    assert "교차 분포" in body and "AP: 4" not in body
+
+
+def test_human_merge_and_retry_recheck(study, monkeypatch):
+    scaffold_workflows("research/config.json")
+    save(study / "issue.json", ISSUE)
+    monkeypatch.setenv("RUNNER_TEMP", str(study))
+    invoke(monkeypatch, "request")
+    with pytest.raises(FileNotFoundError):
+        invoke(monkeypatch, "publish")
+    assert not (study / "research/analysis/8").exists()
+    save(study / "response/probing.json", answer())
+    dive(study)
+    invoke(monkeypatch, "publish")
+    base = Path("research/analysis/8")
+    assert {p.name for p in base.iterdir()} == {"plan.json", "probing.json"}
+    pr = {"number": 22, "merge_commit_sha": "abc", "merged": True, "merged_by": {"type": "User"},
+          "base": {"ref": "main"}, "head": {"repo": {"full_name": "o/r"}, "ref": "research/plan-8-42-1"},
+          "user": {"login": "github-actions[bot]"}, "changed_files": 2}
+    files = [{"filename": p.as_posix(), "status": "added"} for p in base.iterdir()]
+    initial = (base / "probing.json").read_bytes()
+    replies = {"commits/abc/pulls": [pr], "pulls/22": pr, "pulls/22/files": files,
+               "pulls/22/commits?per_page=1": [{"sha": "first", "author": {"login": "github-actions[bot]"}}],
+               "contents/research/analysis/8/probing.json?ref=first": {"content": base64.b64encode(initial).decode()}}
+
+    def fake(args, **kwargs):
+        if args[0] == "git":
+            assert args[1] == "log"
+            return "abc\n"
+        return json.dumps(replies[args[-1].removeprefix("repos/o/r/")])
+
+    monkeypatch.setattr(subprocess, "check_output", fake)
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: None)
+    for key, value in {"REF": "refs/heads/main", "SHA": "abc", "EVENT_NAME": "push", "REPOSITORY": "o/r"}.items():
+        monkeypatch.setenv("GITHUB_" + key, value)
+    invoke(monkeypatch, "verify")
+    probe = json.loads(initial)
+    probe["answer"]["visual"] = "그룹별 건수와 비율을 함께 표시합니다."
+    save(base / "probing.json", probe)
+    invoke(monkeypatch, "verify")
+    probe["answer"]["feasibility"] = "수행 가능"
+    save(base / "probing.json", probe)
+    with pytest.raises(ValueError, match="설명"):
+        invoke(monkeypatch, "verify")
+    (base / "probing.json").write_bytes(initial)
+    for change in ({"merged": False}, {"merged_by": {"type": "Bot"}}, {"changed_files": 3},
+                   {"head": pr["head"] | {"ref": "research/plan-80-42-1"}}):
+        replies["pulls/22"] = pr | change
+        with pytest.raises(ValueError):
+            invoke(monkeypatch, "verify")
+    replies["pulls/22"] = pr
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+    monkeypatch.setenv("GITHUB_SHA", "later")
+    invoke(monkeypatch, "verify")
+    Path("research/queries/approved.sql").write_text("SELECT 1")
+    with pytest.raises(ValueError, match="승인 후"):
+        invoke(monkeypatch, "verify")
+
+
+@pytest.mark.skipif(not shutil.which("bash"), reason="실행 틀은 Bash 사용")
+def test_plan_completion_is_a_separate_issue_comment(study, monkeypatch):
+    scaffold_workflows("research/config.json")
+    steps = yaml.safe_load(Path(".github/workflows/research-plan.yml").read_text(encoding="utf-8"))["jobs"]["plan"]["steps"]
+    publish = next(s["run"] for s in steps if "gh pr create" in s.get("run", ""))
+    retry = next(s["run"] for s in steps if s.get("id") == "retry")
+    notify = steps[-1]["run"]
+    stub = """
+    export ISSUE_NUM=8 GITHUB_REPOSITORY=o/r GITHUB_ENV=env RUNNER_TEMP=. RESULT=success
+    export GITHUB_SERVER_URL=https://github.com RUN_URL=https://github.com/o/r/actions/runs/42
+    export GITHUB_RUN_ID=42 GITHUB_RUN_ATTEMPT=1
+    git() { :; }
+    python() { :; }
+    jq() { if [ "$1" = -er ]; then echo research/recommended/2026-01-01/candidates.json; else cat; fi; }
+    gh() {
+      case "$*" in
+        "api repos/o/r/issues/8") echo '{}' ;;
+        "pr create "*) echo https://github.com/o/r/pull/12 ;;
+        *"pulls?state=open"*) echo https://github.com/o/r/pull/12 ;;
+        *"comments?per_page="*) if [ -f posted ]; then sed -n '/^<!-- /p' posted; fi ;;
+        "issue comment "*) printf '%s %s %s\\n%s\\n' "$1" "$2" "$3" "${!#}" >> posted ;;
+        *) return 1 ;;
+      esac
+    }
+    """
+
+    def run(script):
+        return subprocess.run([shutil.which("bash"), "-e", "-c", stub + script], capture_output=True, check=True)
+
+    start = next(s["run"] for s in steps if s.get("name") == "사전 조사 시작 안내")
+    run(start)
+    posted = Path("posted")
+    initial = posted.read_text(encoding="utf-8")
+    assert "사전 조사 시작" in initial and "대조하고 있습니다" not in initial
+    run(publish)
+    load_env = 'while IFS= read -r line; do export "$line"; done < env\n'
+    run(load_env + notify)
+    body = posted.read_text(encoding="utf-8")
+    assert body.startswith(initial) and body.count("issue comment 8") == 3 and "PATCH" not in body
+    assert "딥리서치 완료" in body and "계획 PR의 근거" in body and "artifacts/" not in body
+    assert "사전 조사" in body and "계획 PR 생성 완료" in body and "본 분석" in body and "Merge" in body
+    assert "https://github.com/o/r/pull/12" in body and "https://github.com/o/r/actions/runs/42" in body
+    run(load_env + notify)
+    Path("env").unlink()
+    run(retry)
+    run(load_env + notify)
+    assert posted.read_text(encoding="utf-8") == body
+    save(study / "issue.json", ISSUE)
+    monkeypatch.setenv("RUNNER_TEMP", str(study))
+    invoke(monkeypatch, "request")
+    save(study / "response/probing.json", answer() | {
+        "scope": "미확인", "feasibility": "추가 준비", "reason": "자료 확인 필요",
+        "requirements": "필수 자료를 확인하세요",
+    })
+    invoke(monkeypatch, "publish")
+    assert not Path("research/analysis/8/plan.json").exists()
+    for result, expected in (("success", "사전 조사 완료 — 연구 계획 보류"), ("failure", "중단")):
+        posted.unlink()
+        run(f"RESULT={result}\n" + notify)
+        body = posted.read_text(encoding="utf-8")
+        assert "issue comment 8" in body and expected in body and "생성 완료" not in body
+        if result == "success":
+            assert "자료 확인 필요" in body and "/retry" in body
+            run(notify)
+            assert posted.read_text(encoding="utf-8") == body
+        else:
+            assert "사전 조사 완료" not in body
+    for stage, hint in (("PR 생성 권한 없음", "/settings/actions"), ("공개 논문 딥리서치와 근거 확인", "해설 응답")):
+        posted.unlink()
+        run(f'RESULT=failure\nSTAGE="{stage}"\n' + notify)
+        body = posted.read_text(encoding="utf-8")
+        assert hint in body and "/retry" in body and "연구 계획 보류" not in body
+
+
+@pytest.mark.skipif(not shutil.which("bash"), reason="실행 틀은 Bash 사용")
+def test_local_retry_and_ai_failure(study):
+    scaffold_workflows("research/config.json")
+    steps = yaml.safe_load(Path(".github/workflows/research-plan.yml").read_text(encoding="utf-8"))["jobs"]["plan"]["steps"]
+    retry = next(s["run"] for s in steps if s.get("id") == "retry")
+    dispatch = next(s["run"] for s in steps if "paper-probing.lock.yml" in s.get("run", ""))
+    stub = """
+    export ISSUE_NUM=8 GITHUB_REPOSITORY=o/r GITHUB_OUTPUT=out GITHUB_ENV=env GITHUB_EVENT_NAME=issue_comment
+    gh() {
+      echo "$*" >> calls
+      case "$*" in
+        *dispatches*) echo 100 ;;
+        *runs/100*) echo failure ;;
+      esac
+    }
+    jq() { cat; echo "$OPEN_URL"; }
+    """
+    def run(script):
+        return subprocess.run([shutil.which("bash"), "-e", "-c", stub + script], capture_output=True)
+    assert run("OPEN_URL=https://github.com/o/r/pull/1\n" + retry).returncode == 0
+    assert "이미 열린 계획" in Path("env").read_text(encoding="utf-8") and not Path("out").exists()
+    assert run(retry).returncode == 0 and "start=true" in Path("out").read_text()
+    assert run(dispatch).returncode != 0
+    assert "run download" not in Path("calls").read_text() and "workflow run" not in Path("calls").read_text()
+    save(Path("research/analysis/8/plan.json"), {"issue_number": 8})
+    assert run("RESUME_COMMENT=31\n" + retry).returncode == 0
+    assert "workflow run" not in Path("calls").read_text()
+    assert run(retry).returncode == 0 and "workflow run research-run.yml" in Path("calls").read_text()

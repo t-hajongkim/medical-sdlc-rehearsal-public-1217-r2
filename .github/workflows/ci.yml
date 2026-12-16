@@ -1,0 +1,53 @@
+name: CI
+
+# PR 과 main 에 올라오는 변경을 검사한다 (고정 부품).
+# 자동 생성 PR은 workflow_dispatch로도 테스트를 호출한다. pull_request 검사가
+# 승인 대기 중이면 승인해야 아래의 고정 부품 변경 검사까지 실행된다.
+# 개인 실습에서는 최신 PR 검사를 직접 확인하고, 기관 운영에서는 Ruleset 으로 필수 지정한다.
+on:
+  pull_request: {}
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # 가드는 PR의 변경 파일을 찾기 위해 공통 조상까지의 이력이 필요하다.
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install -r requirements-dev.txt
+
+      - name: 안전 바닥(고정 부품) 변경 여부 확인
+        if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'allow-core-change')
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python -m harness.core.guard --diff-base "$BASE_SHA"
+
+      - name: 단위 테스트 (계약 · 고정 부품 · 안전)
+        run: python -m pytest -c harness/pytest.ini -q -m "not integration"
+
+      - name: 데모 컨테이너 띄우기
+        run: |
+          docker run -d --name demo-db -p 127.0.0.1:5432:5432 \
+            -e POSTGRES_DB=medical -e POSTGRES_USER=medical -e POSTGRES_PASSWORD=medical \
+            -e LLM_DB_PASSWORD=llm-readonly-local "$(jq -r .demo.image data/demo/data-source.json)"
+
+      - name: 데모 통합 테스트 (기록값 272 · 153 · AP 88 · PA 184)
+        env:
+          DEMO_DB: "1"
+        run: python -m pytest -c harness/pytest.ini -q -m integration
+
+      - name: 연구 파이프라인 진행 현황 요약
+        if: always()
+        run: python -m harness.core progress >> "$GITHUB_STEP_SUMMARY"
