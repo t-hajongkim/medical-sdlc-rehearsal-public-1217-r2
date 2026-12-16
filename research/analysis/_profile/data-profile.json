@@ -1,0 +1,307 @@
+{
+  "source": "demo-postgres:llm.hospital",
+  "record_unit": "흉부 X선 영상 1장",
+  "n_records": 272,
+  "n_subjects": 153,
+  "generated_at": "2026-12-16T17:54:46+00:00",
+  "columns": [
+    {
+      "name": "patient_key",
+      "role": "subject_key",
+      "missing_rate": 0.0,
+      "description": "환자 가명 번호 (같은 환자의 여러 영상을 묶는 데 사용)",
+      "withheld": "identifier"
+    },
+    {
+      "name": "findings_label",
+      "role": "label",
+      "missing_rate": 0.0,
+      "description": "판독문에서 자동 추출한 NIH 14개 소견 라벨. 여러 개면 | 로 구분, 소견 없음은 No Finding",
+      "distribution": {
+        "No Finding": 145,
+        "Infiltration": 45,
+        "Effusion": 33,
+        "Atelectasis": 32,
+        "Fibrosis": 13,
+        "Nodule": 12,
+        "Pneumothorax": 12,
+        "Cardiomegaly": 10,
+        "Emphysema": 9,
+        "Pleural_Thickening": 9,
+        "Consolidation": 7,
+        "Edema": 6,
+        "Pneumonia": 3,
+        "Hernia": 2,
+        "Mass": 2
+      }
+    },
+    {
+      "name": "view_position",
+      "role": "subgroup",
+      "missing_rate": 0.0,
+      "description": "촬영 방향. AP(앞→뒤, 주로 누운 자세) / PA(뒤→앞, 선 자세)",
+      "distribution": {
+        "PA": 184,
+        "AP": 88
+      }
+    },
+    {
+      "name": "sex",
+      "role": "subgroup",
+      "missing_rate": 0.0,
+      "description": "성별",
+      "distribution": {
+        "F": 136,
+        "M": 136
+      }
+    },
+    {
+      "name": "age",
+      "role": "subgroup",
+      "missing_rate": 0.0,
+      "description": "촬영 시 나이 (세)",
+      "distribution": {
+        "0-39": 62,
+        "40-79": 201,
+        "80+": 9
+      }
+    },
+    {
+      "name": "institution_code",
+      "role": "subgroup",
+      "missing_rate": 0.0,
+      "description": "기관 코드 (합성)",
+      "distribution": {
+        "INST01": 62,
+        "INST02": 56,
+        "INST03": 54,
+        "INST05": 52,
+        "INST04": 48
+      }
+    },
+    {
+      "name": "visit_type",
+      "role": "subgroup",
+      "missing_rate": 0.0,
+      "description": "내원 유형 (합성)",
+      "distribution": {
+        "outpatient": 84,
+        "inpatient": 74,
+        "telemedicine": 62,
+        "emergency": 52
+      }
+    },
+    {
+      "name": "followup_no",
+      "role": "other",
+      "missing_rate": 0.0,
+      "description": "같은 환자의 추적 촬영 순번 (0 = 첫 촬영)",
+      "distribution": {
+        "0": 77,
+        "1-4": 99,
+        "5+": 96
+      }
+    },
+    {
+      "name": "insurance_type",
+      "role": "other",
+      "missing_rate": 0.0,
+      "description": "보험 유형 (합성)",
+      "distribution": {
+        "national": 69,
+        "foreign": 63,
+        "uninsured": 56,
+        "medicaid": 42,
+        "private": 42
+      }
+    },
+    {
+      "name": "department",
+      "role": "other",
+      "missing_rate": 0.0,
+      "description": "진료과 (합성)",
+      "distribution": {
+        "internal_medicine": 57,
+        "radiology": 57,
+        "cardiology": 53,
+        "emergency": 53,
+        "pulmonology": 52
+      }
+    },
+    {
+      "name": "ward",
+      "role": "other",
+      "missing_rate": 0.0,
+      "description": "병동 (합성)",
+      "distribution": {
+        "ICU": 68,
+        "ward_C": 61,
+        "ward_B": 53,
+        "ward_A": 50,
+        "ward_D": 40
+      }
+    },
+    {
+      "name": "device_id",
+      "role": "other",
+      "missing_rate": 0.0,
+      "description": "촬영 장비 번호 (합성)",
+      "distribution": {
+        "DEV03": 40,
+        "DEV07": 35,
+        "DEV06": 33,
+        "DEV04": 31,
+        "DEV09": 31,
+        "DEV02": 30,
+        "DEV05": 29,
+        "DEV08": 28,
+        "DEV01": 15
+      },
+      "note": "식별 정보 아님으로 표시됨: 촬영 장비 번호로 사람을 가리키지 않음"
+    },
+    {
+      "name": "report_status",
+      "role": "other",
+      "missing_rate": 0.0,
+      "description": "판독 상태 (합성)",
+      "distribution": {
+        "final": 76,
+        "addendum": 70,
+        "preliminary": 68,
+        "amended": 58
+      }
+    },
+    {
+      "name": "is_synthetic",
+      "role": "other",
+      "missing_rate": 0.0,
+      "description": "합성 데이터 여부",
+      "distribution": {
+        "true": 272
+      }
+    },
+    {
+      "name": "img_width",
+      "role": "other",
+      "missing_rate": 0.0,
+      "description": "영상 가로 픽셀 수",
+      "withheld": "no_bins"
+    },
+    {
+      "name": "img_height",
+      "role": "other",
+      "missing_rate": 0.0,
+      "description": "영상 세로 픽셀 수",
+      "withheld": "no_bins"
+    },
+    {
+      "name": "pixel_spacing_x",
+      "role": "other",
+      "missing_rate": 0.0,
+      "description": "픽셀 간격 가로 (mm)",
+      "withheld": "no_bins"
+    },
+    {
+      "name": "pixel_spacing_y",
+      "role": "other",
+      "missing_rate": 0.0,
+      "description": "픽셀 간격 세로 (mm)",
+      "withheld": "no_bins"
+    },
+    {
+      "name": "report_text",
+      "role": "free_text",
+      "missing_rate": 0.0,
+      "description": "판독문 (합성)",
+      "withheld": "free_text"
+    },
+    {
+      "name": "clinical_info",
+      "role": "free_text",
+      "missing_rate": 0.0,
+      "description": "임상 정보 (합성)",
+      "withheld": "free_text"
+    },
+    {
+      "name": "image_data",
+      "role": "image",
+      "missing_rate": 0.0,
+      "description": "영상 원본",
+      "withheld": "image"
+    },
+    {
+      "name": "study_datetime",
+      "role": "date",
+      "missing_rate": 0.0,
+      "description": "촬영 일시",
+      "withheld": "date"
+    },
+    {
+      "name": "read_datetime",
+      "role": "date",
+      "missing_rate": 0.0,
+      "description": "판독 일시",
+      "withheld": "date"
+    },
+    {
+      "name": "image_file",
+      "role": "identifier",
+      "missing_rate": 0.0,
+      "withheld": "identifier"
+    },
+    {
+      "name": "_orig_patient_id",
+      "role": "identifier",
+      "missing_rate": 0.0,
+      "withheld": "identifier"
+    },
+    {
+      "name": "patient_name",
+      "role": "identifier",
+      "missing_rate": 0.0,
+      "withheld": "identifier"
+    },
+    {
+      "name": "mrn",
+      "role": "identifier",
+      "missing_rate": 0.0,
+      "withheld": "identifier"
+    },
+    {
+      "name": "birth_date",
+      "role": "identifier",
+      "missing_rate": 0.0,
+      "withheld": "identifier"
+    },
+    {
+      "name": "phone",
+      "role": "identifier",
+      "missing_rate": 0.0,
+      "withheld": "identifier"
+    },
+    {
+      "name": "accession_no",
+      "role": "identifier",
+      "missing_rate": 0.0,
+      "withheld": "identifier"
+    },
+    {
+      "name": "ordering_physician",
+      "role": "identifier",
+      "missing_rate": 0.0,
+      "withheld": "identifier"
+    },
+    {
+      "name": "radiologist",
+      "role": "identifier",
+      "missing_rate": 0.0,
+      "withheld": "identifier"
+    },
+    {
+      "name": "seed_id",
+      "role": "identifier",
+      "missing_rate": 0.0,
+      "withheld": "identifier"
+    }
+  ]
+}
